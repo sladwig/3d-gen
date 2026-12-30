@@ -78,6 +78,6 @@ The [MLX port](https://github.com/lyonsno/trellis2mlx) requires [Meta DINOv3 acc
 
 Both backends support `--seed` and `--rig`. For expensive runs, save the static GLB first and run `rig` separately so that changes to the skeleton do not require new geometry inference. Only the final GLB is retained by a chained run.
 
-## Licences of models and backends
+## Licence
 
-This repository contains no model weights or backend code. Each backend and its weights come from their own authors under their own terms, some of which restrict commercial use. Check them before using the results.
+The code in this repository is under the [MIT licence](LICENSE). It contains no model weights or backend code. Each backend and its weights come from their own authors under their own terms, some of which restrict commercial use. Check them before using the results.
