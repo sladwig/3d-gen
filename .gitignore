@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+*.egg-info
+.venv/
+
+# Backends fetched on first use
+.backends/
+
+# Inputs and results
+out/
+*.glb
+*.gltf
+*.obj
+*.ply
+*.gif
+*.png
+*.jpg
+*.jpeg
+
+# Local settings
+.env*
+.DS_Store

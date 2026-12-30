@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "3d-gen"
+version = "0.1.0"
+description = "Local text/image-to-3D generation and rigging from one command line"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "accelerate>=1.13.0",
+    "diffusers>=0.37.1",
+    "huggingface-hub>=1.0",
+    "numpy>=2.4.4",
+    "pillow>=12.2.0",
+    "torch>=2.11.0",
+    "torchvision>=0.26.0",
+    "transformers>=5.5.1",
+    "trimesh>=4.9.0",
+]
+
+[project.scripts]
+"3d-gen" = "local_3dgen:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["local_3dgen.py", "local_rig.py", "local_mesh.py", "local_makehuman.py"]
