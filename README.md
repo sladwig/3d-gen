@@ -23,6 +23,84 @@ uv run 3d-gen rig --mesh dog.obj --rig-class quadruped --seed 7 -o dog.glb
 uv run 3d-gen generate -m triposr -i character.png --rig -o character.glb
 ```
 
+## From one picture to a light, rigged character
+
+```sh
+uv run 3d-gen -m pixal3d -i character.png --draw-views --finish --repaint --rig -o character.glb
+```
+
+Or step by step, which lets you look at each result and repeat only what went wrong:
+
+```sh
+uv run 3d-gen views -i character.png -o views/
+uv run 3d-gen -m pixal3d --views views/ --mesh-scale 1.0 -o dense.glb
+uv run 3d-gen finish --mesh dense.glb --faces 15000 -o light.glb
+uv run 3d-gen repaint --mesh light.glb --views views/ -o painted.glb
+uv run 3d-gen rig --mesh painted.glb -o rigged.glb
+uv run 3d-gen animate --mesh rigged.glb -p "a person walks forward" --loop --clip walk -o walking.glb
+```
+
+### Drawing the missing views
+
+`views` draws the back and both sides of a front picture with [FLUX.2 klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) through [mflux](https://github.com/mflux-community/mflux), removes the backgrounds and brings all four to one scale. Apple Silicon only. The first use downloads about 5 GB. `--views-model DIR` uses a local copy of the model instead.
+
+Look at the pictures before going on. The sides are drawn separately and can disagree about pockets, straps and arms. Redraw with another `--seed`, or replace a picture with one of your own. In `02-right.png` the face points to the left edge of the picture, in `04-left.png` to the right edge.
+
+### Finishing
+
+`finish` turns a dense generated mesh into a light one. It wraps a new closed surface around the outside, so that inner walls and tangles stay behind, slims it, and bakes color, roughness, metalness and relief into fresh textures. It needs [Blender](https://www.blender.org) 4.2 or newer on PATH, in `/Applications` or named by `BLENDER`.
+
+- `--faces` is the triangle count, default 15000. `--texture-resolution` is the texture size, default 2048 here.
+- `--topology slim`, the default, keeps small parts such as fingers and ears. `--topology quads` makes an even grid with [AutoRemesher](https://github.com/huxingyi/autoremesher), which suits plain shapes and loses thin ones. The Mac build is downloaded on first use. Elsewhere set `AUTOREMESHER`. The triangle count is then only approximate, and the GLB still holds triangles.
+- Gaps narrower than about 1/500 of the height are closed. Parts that nearly touch can grow together.
+- Bodies become solid. Deep hollows with a narrow opening are closed too, such as the inside of a bottle or high up under a skirt.
+- Finish before rigging. A mesh that already has a skeleton is refused.
+
+### Repainting
+
+Generated textures are plain: faces lose their expression and colors drift. `repaint` lays the pictures the mesh was made from back onto it. Only the color texture changes, so it also works on a mesh that already has a skeleton. It needs no GPU and no Blender.
+
+```sh
+uv run 3d-gen repaint --mesh light.glb --views views/ -o painted.glb
+uv run 3d-gen repaint --mesh light.glb -i front.png -o painted.glb
+```
+
+- The front picture wins where it saw the surface, the others fill in. What no picture shows keeps its generated color, corrected towards the pictures.
+- Paint that would land on a part of another color, such as shirt on an arm that hangs differently in a side view, is left out.
+- Light and shadow in the pictures become part of the texture. Evenly lit pictures give the best results.
+- Side views whose arms hang differently from the front can leave a faint shadow of a hand on the clothes.
+- The mesh must stand upright. Pixal3D's meshes look towards -z. For one that looks towards +z, as glTF recommends, add `--face +z`.
+
+### Animating
+
+`animate` turns a description into a motion with [Kimodo](https://github.com/nv-tlabs/kimodo) and adds it to a rigged GLB as an animation clip. Run it again on its own output to collect several clips in one file.
+
+```sh
+uv run 3d-gen animate --mesh rigged.glb -p "a person walks forward" --loop --in-place --clip walk -o moving.glb
+uv run 3d-gen animate --mesh moving.glb -p "a person waves with the right hand" --seconds 3 --clip wave -o moving.glb
+```
+
+- It needs a humanoid skeleton with Mixamo names, as `rig` makes them. MakeHuman bodies and quadrupeds are not supported.
+- Describe one person and what they do. `--seconds` is the length, 1 to 10, default 4. Try another `--seed` if you do not like the result.
+- `--loop` cuts out the stretch that repeats best and leads its end back into its start. `--in-place` leaves out the distance walked.
+- Fingers, faces, hair and loose clothes do not move by themselves. Feet can slide a little when the legs have other proportions than the model's.
+- The first use builds [kimodo.cpp](https://github.com/localai-org/kimodo.cpp) with CMake and downloads about 5.5 GB. It runs on the CPU.
+- The motion model has the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/). Its text encoder is made from Meta Llama 3 and keeps [those terms](https://www.llama.com/llama3/license/).
+
+### Splitting into parts
+
+`parts` splits a model into pieces such as hat, sleeves and shoes, so that a game can hide, swap or tint them. It uses [SAMPart3D](https://github.com/Pointcept/SAMPart3D) through its [Apple Silicon port](https://github.com/AssetFurnace/sampart3d-mac).
+
+```sh
+uv run 3d-gen parts --mesh rigged.glb --detail medium -o parts.glb
+```
+
+- `--detail` is `fine`, `medium` or `coarse`. All three are computed at once and kept, so trying another one is quick.
+- Each part becomes a node named `part-00`, `part-01` and so on, the largest first. Textures, bones and animation clips stay.
+- Parts follow what looks separate, so a hat may stay with the head, or a shirt with the skirt. Expect several minutes and up to 16 GB of memory.
+- The parts are cut out of one surface. They are open where they were joined, and nothing is modelled underneath.
+- The first use downloads about 3 GB. Backbone and port have the MIT licence, [SAM](https://huggingface.co/facebook/sam-vit-huge) has Apache 2.0.
+
 ## MakeHuman
 
 Generate a human locally on CPU with a compact 17-joint skeleton and body weights. The default female body uses the preset's native scale and rest pose. Both presets include a skin automatically, so adding `--rig` keeps the built-in skeleton. Use SkinTokens for existing meshes.

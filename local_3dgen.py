@@ -9,7 +9,12 @@ Commands:
   generate   Best complete asset the backend can produce (mesh + texture if supported)
   mesh       Geometry-focused generation
   texture    Texture an existing mesh where the backend supports it
+  views      Draw back and side views of a front picture, for Pixal3D's --views
+  finish     Slim a dense mesh and bake its detail into textures
+  repaint    Paint the source pictures back onto a mesh made from them
   rig        Predict a skeleton and skin weights locally with SkinTokens
+  animate    Add a motion described in words to a rigged character
+  parts      Split a mesh into separate parts
   preview    Produce a simple preview artifact where supported
 
 Supported local backends:
@@ -29,8 +34,13 @@ Notes:
 
 Usage examples:
   uv run 3d-gen -m pixal3d -i character.png --rig -o character.glb
+  uv run 3d-gen -m pixal3d -i character.png --draw-views --finish --repaint --rig -o character.glb
+  uv run 3d-gen views -i character.png -o views/
+  uv run 3d-gen finish --mesh dense.glb --faces 15000 -o light.glb
+  uv run 3d-gen repaint --mesh light.glb --views views/ -o painted.glb
   uv run 3d-gen -m trellis2-mlx -i character.png --resolution 768 -o detailed.glb
   uv run 3d-gen rig --mesh character.glb -o character-rigged.glb
+  uv run 3d-gen animate --mesh character-rigged.glb -p "a person walks forward" --loop --clip walk -o walking.glb
   uv run 3d-gen generate -m triposr -i character.png --rig -o character.glb
 
   # Common one-shot path; with Shap-E this creates a mesh-only asset.
@@ -197,7 +207,7 @@ MODEL_ALIASES = {
 MESH_FORMATS = {"ply", "obj", "glb", "gltf"}
 PREVIEW_FORMATS = {"gif"}
 OUTPUT_FORMATS = MESH_FORMATS | PREVIEW_FORMATS
-COMMANDS = {"generate", "mesh", "texture", "preview", "rig"}
+COMMANDS = {"generate", "mesh", "texture", "preview", "rig", "views", "finish", "repaint", "animate", "parts"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -757,12 +767,24 @@ def add_common_args(p: argparse.ArgumentParser):
     p.add_argument("--model", "-m", required=False, help=model_help_text())
     p.add_argument("--prompt", "-p", required=False, help="Text prompt describing the 3D asset")
     p.add_argument("--image", "-i", default=None, help="Input/reference image for image-to-3D or texture conditioning")
-    p.add_argument("--mesh", default=None, help="Input mesh for texture or rig")
+    p.add_argument("--mesh", default=None, help="Input mesh for texture, finish, repaint, rig, animate or parts")
     p.add_argument("--rig", action="store_true", help="Rig the generated mesh and export a skinned GLB")
     p.add_argument("--rig-class", choices=["humanoid", "quadruped", "custom"], default="humanoid",
                    help="SkinTokens skeleton class (default humanoid)")
     p.add_argument("--rig-transfer", choices=["straight", "surface", "facing"], default="straight",
                    help="Skin weight transfer method (default straight)")
+    p.add_argument("--draw-views", action="store_true", help="Pixal3D: draw the back and sides from --image first, then build from all four")
+    p.add_argument("--views-model", help="Local FLUX.2 klein 4B directory for drawing views (default: the Hugging Face model)")
+    p.add_argument("--finish", action="store_true", help="Slim the generated mesh and bake its detail, before any rigging")
+    p.add_argument("--repaint", action="store_true", help="Pixal3D: paint the input pictures back onto the mesh, after finishing and before rigging")
+    p.add_argument("--face", choices=["-z", "+z"], help="repaint: where the mesh looks, in glTF axes (default -z, as Pixal3D makes them)")
+    p.add_argument("--faces", type=int, help="Triangle count after finishing (default 15000)")
+    p.add_argument("--topology", choices=["slim", "quads"], help="finish: slim keeps small parts (default), quads makes an even grid")
+    p.add_argument("--detail", choices=["fine", "medium", "coarse"], help="parts: how finely to split (default medium)")
+    p.add_argument("--seconds", type=float, help="animate: length of the clip (default 4, at most 10)")
+    p.add_argument("--clip", help="animate: name of the clip (default: from the prompt)")
+    p.add_argument("--loop", action="store_true", help="animate: cut the clip so that its end leads back into its start")
+    p.add_argument("--in-place", action="store_true", help="animate: leave out the distance walked, for games that move the figure themselves")
     p.add_argument("--format", "-f", choices=sorted(OUTPUT_FORMATS), default=None, help="Output format")
     p.add_argument("--output", "-o", default=None, help="Output file path")
     p.add_argument("--mh-body", choices=["female", "male"], help="MakeHuman adult preset (default female)")
@@ -781,7 +803,7 @@ def add_common_args(p: argparse.ArgumentParser):
     p.add_argument("--texture-repo", default=None, help="Override texture model repository")
     p.add_argument("--octree-resolution", type=int, default=256, help="Mesh extraction resolution for supported backends")
     p.add_argument("--mc-level", type=float, default=None, help="Hunyuan3D marching-cubes level")
-    p.add_argument("--texture-resolution", type=int, default=1024, help="Texture bake resolution for supported backends")
+    p.add_argument("--texture-resolution", type=int, default=None, help="Texture bake resolution for supported backends (default 1024, finish 2048)")
     p.add_argument("--vertex-color", action="store_true", help="Ask supported mesh backends for vertex colors")
     p.add_argument("--render-chunk-size", type=int, default=8192, help="TripoSR renderer chunk size")
     p.add_argument("--remesh", default="none", choices=["none", "triangle", "quad"], help="Stable Fast 3D remesh mode")
@@ -836,7 +858,11 @@ def list_models():
         if cfg["supports_preview"]:
             caps.append("preview")
         print(f"  {name:<14} {cfg['complete_asset']:<12} {', '.join(caps):<28} {cfg['note']}")
-    print("\nLocal rigging: skintokens (rig --mesh FILE or append --rig to generation)")
+    print("\nPictures: views -i FILE -o DIR   Finishing: finish --mesh FILE or append --finish to generation")
+    print("Repainting: repaint --mesh FILE with -i FILE or --views DIR, or append --repaint to Pixal3D")
+    print("Parts: parts --mesh FILE.glb --detail fine|medium|coarse")
+    print("Motion: animate --mesh RIGGED.glb -p \"a person waves\"")
+    print("Local rigging: skintokens (rig --mesh FILE or append --rig to generation)")
     print("\nCommon aliases:")
     print("  shap-e, shapee                 -> shape-e")
     print("  triposr, tripo-sr, tripo, tsr  -> triposr")
@@ -871,6 +897,82 @@ def run_rig(source, output, args):
     print(f"[OK]  Rigged GLB saved → {output}")
 
 
+def run_finish(source, output, args):
+    from local_finish import finish
+    try:
+        finish(source, output, args.faces or 15000, args.finish_texture, args.topology or "slim", args.auto_install)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"[ERROR] Finishing failed: {exc}")
+    print(f"[OK]  Finished GLB saved → {output}")
+
+
+def run_views(directory, args):
+    from local_views import draw
+    try:
+        draw(args.image, directory, args.auto_install, args.seed, args.views_model)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"[ERROR] Drawing views failed: {exc}")
+    print(f"[OK]  Four views saved → {directory}")
+
+
+def run_repaint(source, output, args):
+    from local_repaint import repaint
+    try:
+        repaint(source, args.views or args.image, output, args.face or "-z", args.auto_install)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"[ERROR] Repainting failed: {exc}")
+    print(f"[OK]  Repainted GLB saved → {output}")
+
+
+def run_parts(parser, args):
+    from local_parts import split
+    if not args.mesh or Path(args.mesh).suffix.lower() != ".glb":
+        parser.error("parts requires --mesh PATH (.glb).")
+    if args.model or args.image or args.prompt or args.rig or args.finish or args.repaint:
+        parser.error("parts only splits an existing mesh.")
+    if args.format not in (None, "glb") or Path(args.output or "").suffix.lower() not in ("", ".glb"):
+        parser.error("parts requires .glb output.")
+    level = args.detail or "medium"
+    output = ensure_output_suffix(args.output, "glb") if args.output else output_filename("sampart3d", "parts", level, "glb")
+    try:
+        split(args.mesh, output, level, args.auto_install)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"[ERROR] Splitting failed: {exc}")
+    print(f"[OK]  Parts saved → {output}")
+
+
+def run_animate(parser, args):
+    from local_animate import animate
+    if not args.mesh or Path(args.mesh).suffix.lower() != ".glb" or not (args.prompt or "").strip():
+        parser.error("animate requires --mesh PATH (a rigged .glb) and --prompt.")
+    if args.model or args.image or args.rig or args.finish or args.repaint:
+        parser.error("animate only adds a motion to a rigged mesh.")
+    if args.format not in (None, "glb") or Path(args.output or "").suffix.lower() not in ("", ".glb"):
+        parser.error("animate requires .glb output.")
+    seconds = 4. if args.seconds is None else args.seconds
+    if not 1 <= seconds <= 10:
+        parser.error("--seconds must be between 1 and 10.")
+    if args.seed is not None and not 0 <= args.seed < 2**64:
+        parser.error("Use an unsigned 64-bit seed.")
+    output = ensure_output_suffix(args.output, "glb") if args.output else output_filename("kimodo", "animate", "text", "glb")
+    # The clip is added to the file, so writing over the input is fine: nothing is lost.
+    try:
+        animate(args.mesh, args.prompt.strip(), output, seconds, args.seed, args.clip, args.loop, args.in_place, args.auto_install)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"[ERROR] Animating failed: {exc}")
+    print(f"[OK]  Animated GLB saved → {output}")
+
+
+def after_generation(source, output, args):
+    """The steps after generation, in the only order that works: finishing drops a skeleton and makes the texture to paint on."""
+    steps = [step for wanted, step in ((args.finish, run_finish), (args.repaint, run_repaint), (args.rig, run_rig)) if wanted]
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, step in enumerate(steps):
+            made = output if step is steps[-1] else Path(tmp) / f"step-{i}.glb"
+            step(source, made, args)
+            source = made
+
+
 def run_native_mesh(parser, args):
     from local_mesh import generate, PIXAL
     pixal = args.model == PIXAL
@@ -878,14 +980,19 @@ def run_native_mesh(parser, args):
         parser.error(f"{args.model} accepts image input for generate or mesh only.")
     if args.format not in (None, "glb") or Path(args.output or "").suffix.lower() not in ("", ".glb"):
         parser.error(f"{args.model} requires GLB output.")
-    if args.views:
+    if args.draw_views:
+        if not pixal or args.views or not args.image:
+            parser.error("--draw-views requires Pixal3D and --image, without --views.")
+        if args.mesh_scale is None:
+            args.mesh_scale = 1.0
+    elif args.views:
         if not pixal or args.image or not Path(args.views).is_dir():
             parser.error("--views requires Pixal3D and an existing directory, without --image.")
         if args.mesh_scale is None and not (Path(args.views) / "transforms.json").is_file():
             parser.error("Supply --mesh-scale for four views without transforms.json.")
-    elif not args.image or not Path(args.image).is_file():
+    if not args.views and (not args.image or not Path(args.image).is_file()):
         parser.error(f"{args.model} requires an existing --image file.")
-    if args.mesh_scale is not None and (not args.views or not 0 < args.mesh_scale < float("inf")):
+    if args.mesh_scale is not None and (not (args.views or args.draw_views) or not 0 < args.mesh_scale < float("inf")):
         parser.error("--mesh-scale requires --views and a positive finite value.")
     if pixal and any(v is not None for v in (args.steps, args.resolution, args.target_faces)):
         parser.error("Pixal3D uses a fixed 1024 pipeline. Drop --steps, --resolution and --target-faces.")
@@ -904,12 +1011,15 @@ def run_native_mesh(parser, args):
     if args.image and Path(output).resolve() == Path(args.image).resolve():
         parser.error("Choose a different output to preserve the input image.")
     try:
-        if args.rig:
-            with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
+            if args.draw_views:
+                args.views = str(Path(tmp) / "views")
+                run_views(args.views, args)
+            if args.rig or args.finish or args.repaint:
                 source = Path(tmp) / "mesh.glb"
                 generate(args, source)
-                return run_rig(source, output, args)
-        generate(args, output)
+                return after_generation(source, output, args)
+            generate(args, output)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(f"[ERROR] {args.model}: {exc}")
     print(f"[OK]  3D artifact saved → {output}")
@@ -955,22 +1065,75 @@ def main(argv=None):
     if args.command is None:
         args.command = "generate"
 
+    if args.faces is not None and args.faces < 100:
+        parser.error("--faces must be at least 100.")
+    if args.texture_resolution is not None and args.texture_resolution < 1:
+        parser.error("--texture-resolution must be positive.")
+    if (args.faces or args.topology) and not (args.finish or args.command == "finish"):
+        parser.error("--faces and --topology require finish or --finish.")
+    if args.views_model and not (args.draw_views or args.command == "views"):
+        parser.error("--views-model requires views or --draw-views.")
+    if args.face and not (args.repaint or args.command == "repaint"):
+        parser.error("--face requires repaint or --repaint.")
+    if args.repaint and (normalize_model_name(args.model) != "pixal3d" or args.with_texture is False or args.command == "mesh"):
+        parser.error("--repaint requires -m pixal3d with textures. For an existing mesh use the repaint command.")
+    if args.draw_views and normalize_model_name(args.model) != "pixal3d":
+        parser.error("--draw-views requires -m pixal3d.")
+    args.finish_texture = args.texture_resolution or 2048
+    args.texture_resolution = args.texture_resolution or 1024
+
+    if args.command == "parts":
+        return run_parts(parser, args)
+    if args.detail:
+        parser.error("--detail requires parts.")
+    if args.command == "animate":
+        return run_animate(parser, args)
+    if args.seconds is not None or args.clip or args.loop or args.in_place:
+        parser.error("--seconds, --clip, --loop and --in-place require animate.")
+
+    if args.command == "views":
+        if not args.image or not Path(args.image).is_file() or not args.output:
+            parser.error("views requires an existing --image and an --output directory.")
+        if args.model or args.rig or args.finish or args.repaint or args.mesh:
+            parser.error("views only draws pictures. Use generate -m pixal3d --draw-views to go on to a mesh.")
+        return run_views(args.output, args)
+
     if normalize_model_name(args.model) == "makehuman":
+        if args.finish:
+            parser.error("MakeHuman bodies are light already. Drop --finish.")
         return run_makehuman(parser, args)
     if any(v is not None for v in (args.mh_body, args.mh_height, args.mh_atlas)):
         parser.error("--mh-body, --mh-height and --mh-atlas require -m makehuman.")
 
-    if args.command == "rig" or args.rig:
+    if args.command in ("rig", "finish", "repaint") or args.rig or args.finish or args.repaint:
         if args.command == "preview":
-            parser.error("--rig requires a mesh-producing command.")
+            parser.error("--rig, --finish and --repaint require a mesh-producing command.")
         if args.format not in (None, "glb") or Path(args.output or "").suffix.lower() not in ("", ".glb"):
-            parser.error("Rigging requires .glb output.")
+            parser.error("Rigging, finishing and repainting require .glb output.")
         if args.seed is not None and not 0 <= args.seed < 2**64:
             parser.error("Rigging requires an unsigned 64-bit seed.")
         args.format = "glb"
         destination = ensure_output_suffix(args.output, "glb") if args.output else None
         if args.mesh and destination and Path(args.mesh).resolve() == Path(destination).resolve():
             parser.error("Choose a different output to preserve the input mesh.")
+        if args.command == "finish":
+            if not args.mesh or Path(args.mesh).suffix.lower() not in (".glb", ".obj", ".ply"):
+                parser.error("finish requires --mesh PATH (.glb, .obj or .ply).")
+            if args.model:
+                parser.error("finish works on an existing mesh. Omit --model.")
+            args.finish = True
+            return after_generation(args.mesh, destination or output_filename("mesh", "finish", args.topology or "slim", "glb"), args)
+        if args.command == "repaint":
+            if not args.mesh or Path(args.mesh).suffix.lower() != ".glb":
+                parser.error("repaint requires --mesh PATH (.glb).")
+            if args.model or args.finish:
+                parser.error("repaint works on an existing mesh. Omit --model and finish first.")
+            if bool(args.image) == bool(args.views):
+                parser.error("repaint requires either --image with the front picture or --views with all four.")
+            if not (Path(args.image).is_file() if args.image else Path(args.views).is_dir()):
+                parser.error(f"Not found: {args.image or args.views}")
+            args.repaint = True
+            return after_generation(args.mesh, destination or output_filename("mesh", "repaint", "pictures", "glb"), args)
         if args.command == "rig":
             if not args.mesh or Path(args.mesh).suffix.lower() not in (".glb", ".obj", ".ply"):
                 parser.error("rig requires --mesh PATH (.glb, .obj or .ply).")
@@ -1038,7 +1201,7 @@ def main(argv=None):
     print("[INFO] Loading/running backend ...")
     try:
         if model_cfg["backend"] == "shape-e":
-            artifact = run_shape_e(args, model_cfg, mode, "ply" if args.rig else output_format, image)
+            artifact = run_shape_e(args, model_cfg, mode, "ply" if args.rig or args.finish else output_format, image)
         elif model_cfg["backend"] == "triposr":
             artifact = run_triposr(args, model_cfg, mode, output_format, image)
         elif model_cfg["backend"] == "stable-fast-3d":
@@ -1053,13 +1216,13 @@ def main(argv=None):
         sys.exit(f"[ERROR] Missing dependency: {exc.name}. Install project dependencies first with `uv sync` or backend docs.")
 
     out_path = ensure_output_suffix(args.output or output_filename(args.model, args.command, mode, output_format), output_format)
-    if args.rig:
+    if args.rig or args.finish:
         with tempfile.TemporaryDirectory() as tmp:
             # Diffusers Shap-E exposes a PLY exporter, not a GLB exporter.
             fmt = "ply" if args.model == "shape-e" else "glb"
             source = Path(tmp) / f"mesh.{fmt}"
             export_mesh(artifact, str(source), fmt)
-            return run_rig(source, out_path, args)
+            return after_generation(source, out_path, args)
     if output_format in PREVIEW_FORMATS:
         export_preview(artifact, out_path)
     else:

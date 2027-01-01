@@ -6,7 +6,7 @@ import json
 import subprocess
 import tempfile
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 PIXAL = 'pixal3d'
 TRELLIS = 'trellis2-mlx'
@@ -18,11 +18,17 @@ PIXAL_MODELS = {
     'sv': ('raven38/pixal3d-sv-q8_0-v1', '46d399ac986f45a0d7f5b1ca5058614d8729a131'),
     'mv': ('raven38/pixal3d-q8_0-v1', '1c4f4bdddb5fef1dc5efa512d4b88e899b10bd91'),
 }
+# Left alone, the resolver may take a numba beta together with a numpy it cannot work with.
+REMBG = ['rembg[cpu]==2.0.76', 'numba==0.62.1', 'numpy==2.3.5']
 DINO = 'facebook/dinov3-vitl16-pretrain-lvd1689m'
 
 
 def checkout(model, install):
-    repo, rev = SOURCES[model]
+    return fetch(*SOURCES[model], install)
+
+
+def fetch(repo, rev, install):
+    """A pinned copy of a repository with its submodules."""
     root = Path.cwd() / '.backends' / repo.split('/')[1]
     if not root.exists():
         if not install:
@@ -34,8 +40,7 @@ def checkout(model, install):
             subprocess.run(['git', 'fetch', '--depth=1', f'https://github.com/{repo}.git', rev],
                            cwd=dest, check=True)
             subprocess.run(['git', 'checkout', '--detach', 'FETCH_HEAD'], cwd=dest, check=True)
-            if model == PIXAL:
-                subprocess.run(['git', 'submodule', 'update', '--init', '--recursive'], cwd=dest, check=True)
+            subprocess.run(['git', 'submodule', 'update', '--init', '--recursive', '--depth=1'], cwd=dest, check=True)
             dest.rename(root)
     actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
     if actual != rev:
@@ -56,17 +61,19 @@ def pixal_binary(install):
     return binary
 
 
-def python_env(root, package, install):
+def python_env(root, packages, install):
     python = root / '.venv/bin/python'
     marker = root / '.venv/.3d-gen-ready'
-    if not marker.exists() or not python.exists():
+    # The marker names what was installed, so that a changed pin reaches environments made before it.
+    wanted = '\n'.join(packages)
+    if not marker.exists() or marker.read_text() != wanted or not python.exists():
         if not install:
             raise ValueError(f'Missing environment in {root}. Run once without --no-auto-install.')
         root.mkdir(parents=True, exist_ok=True)
         if not python.exists():
             subprocess.run(['uv', 'venv', '--python', '3.12', '.venv'], cwd=root, check=True)
-        subprocess.run(['uv', 'pip', 'install', '--python', python, package], cwd=root, check=True)
-        marker.touch()
+        subprocess.run(['uv', 'pip', 'install', '--python', python, *packages], cwd=root, check=True)
+        marker.write_text(wanted)
     return python
 
 
@@ -111,6 +118,29 @@ def trellis_weights(resolution, install):
              ['ckpts/ss_dec_conv3d_16l8_fp16.safetensors'], install, cache)
 
 
+def fill_pinholes(original, path):
+    """Background removal takes the white of an eye for background. Give small enclosed holes back, keep large ones such as
+    the gap between arm and body."""
+    with Image.open(path) as image:
+        cut = image.convert('RGBA')
+    # 0 is a hole or outside, 255 the subject. The added border joins everything outside.
+    solid = ImageOps.expand(cut.getchannel('A').point(lambda a: 255 if a > 200 else 0), 1, 0)
+    size = solid.histogram()[255]
+    ImageDraw.floodfill(solid, (0, 0), 128)
+    fill = Image.new('L', solid.size, 0)
+    while box := solid.point(lambda v: 255 if v == 0 else 0).getbbox():
+        row = solid.crop((box[0], box[1], box[2], box[1] + 1))
+        spot = (box[0] + row.tobytes().index(0), box[1])
+        ImageDraw.floodfill(solid, spot, 64)
+        hole = solid.point(lambda v: 255 if v == 64 else 0)
+        if hole.histogram()[255] < size * .003:
+            fill.paste(255, mask=hole)
+        solid.paste(128, mask=hole)
+    fill = fill.crop((1, 1, 1 + cut.width, 1 + cut.height))
+    cut.paste(original.convert('RGBA'), mask=fill)
+    cut.save(path)
+
+
 def cutout(source, dest, install):
     with Image.open(source) as image:
         rgba = ImageOps.exif_transpose(image).convert('RGBA')
@@ -123,10 +153,12 @@ def cutout(source, dest, install):
     weights = Path(os.environ.get('U2NET_HOME', Path.home() / '.u2net')) / 'u2net.onnx'
     if not install and not weights.is_file():
         raise ValueError('Use a transparent PNG or enable auto-install for background removal.')
-    python = python_env(Path.cwd() / '.backends/rembg', 'rembg[cpu]==2.0.76', install)
-    rgba.convert('RGB').save(dest)
+    python = python_env(Path.cwd() / '.backends/rembg', REMBG, install)
+    original = rgba.convert('RGB')
+    original.save(dest)
     subprocess.run([python, '-c', 'from rembg import remove; from pathlib import Path; import sys; '
                     'p=Path(sys.argv[1]); p.write_bytes(remove(p.read_bytes()))', dest], check=True)
+    fill_pinholes(original, dest)
 
 
 def validate_views(directory):
@@ -178,7 +210,7 @@ def generate(args, output):
                 cmd.append('--no-texture')
         else:
             root = checkout(TRELLIS, install)
-            python = python_env(root, '.', install)
+            python = python_env(root, ['.'], install)
             trellis_weights(args.resolution, install)
             image = dest.with_name('cutout.png')
             cutout(args.image, image, install)
