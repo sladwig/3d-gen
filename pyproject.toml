@@ -26,4 +26,4 @@ dependencies = [
 "3d-gen" = "local_3dgen:main"
 
 [tool.hatch.build.targets.wheel]
-only-include = ["local_3dgen.py", "local_rig.py", "local_mesh.py", "local_makehuman.py"]
+only-include = ["local_3dgen.py", "local_rig.py", "local_mesh.py", "local_makehuman.py", "local_views.py", "local_finish.py", "finish_blender.py", "local_repaint.py", "local_glb.py", "local_animate.py", "local_parts.py"]
